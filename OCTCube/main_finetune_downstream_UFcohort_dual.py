@@ -202,7 +202,7 @@ def get_model(patient_dataset_type,args):
         )
     return model
 
-def load_model_checkpoint(model, finetune, patient_dataset_type, args, pretrain_flag = True):
+def load_model_checkpoint(model, finetune, patient_dataset_type, args, pretrain_flag = True, return_msg = False):
     # Load OCT model checkpoint
     checkpoint = torch.load(finetune, map_location='cpu')
     print("Load pre-trained checkpoint from: %s" % finetune)
@@ -244,6 +244,8 @@ def load_model_checkpoint(model, finetune, patient_dataset_type, args, pretrain_
     # manually initialize fc layer
     if pretrain_flag:
         trunc_normal_(model.head.weight, std=2e-5)
+    if return_msg:
+        return model, msg
     return model
 
 def get_args_parser():
@@ -258,6 +260,10 @@ def get_args_parser():
 
     # New parameters
     parser.add_argument('--load_non_flash_attn_to_flash_attn', default=False, action='store_true', help='use focal loss')
+    parser.add_argument('--freeze_extractor', default=False, action='store_true',
+                        help='Freeze both pretrained towers (everything loaded from --oct_finetune / '
+                             '--fundus_finetune) and train only each tower\'s head (+ keys missing from '
+                             'the checkpoints). Requires both checkpoints.')
     parser.add_argument('--not_use_2d_aug', default=False, action='store_true', help='not use 2D augmentation')
     parser.add_argument('--not_print_logits', default=False, action='store_true', help='not print logits')
     parser.add_argument('--not_save_figs', default=False, action='store_true', help='not save figures')
@@ -700,10 +706,25 @@ def main(args):
         oct_model = model.vit_model_1
         fundus_model = model.vit_model_2
 
+        # parameter names (relative to DualViT) NOT loaded from a checkpoint;
+        # used by --freeze_extractor to decide what stays trainable
+        tower_missing = set()
         if args.oct_finetune:
-            oct_model = load_model_checkpoint(oct_model, args.oct_finetune, '3D_st_flash_attn_nodrop', args, pretrain_flag=False)
+            oct_model, oct_msg = load_model_checkpoint(oct_model, args.oct_finetune, '3D_st_flash_attn_nodrop', args, pretrain_flag=False, return_msg=True)
+            tower_missing |= {f'vit_model_1.{k}' for k in getattr(oct_msg, 'missing_keys', [])}
         if args.fundus_finetune:
-            fundus_model = load_model_checkpoint(fundus_model, args.fundus_finetune, "2D_flash_attn", args, pretrain_flag=False)
+            fundus_model, fundus_msg = load_model_checkpoint(fundus_model, args.fundus_finetune, "2D_flash_attn", args, pretrain_flag=False, return_msg=True)
+            tower_missing |= {f'vit_model_2.{k}' for k in getattr(fundus_msg, 'missing_keys', [])}
+
+        if args.freeze_extractor and not args.eval:
+            if not (args.oct_finetune and args.fundus_finetune):
+                raise ValueError('--freeze_extractor needs both --oct_finetune and --fundus_finetune '
+                                 '(an un-loaded tower would be frozen at random init)')
+            # DualViT averages the two towers' head outputs, so each tower's
+            # task head is the classifier: keep both heads trainable
+            trainable = tower_missing | {f'{t}.head.{w}' for t in ('vit_model_1', 'vit_model_2')
+                                         for w in ('weight', 'bias')}
+            misc.freeze_pretrained_extractor(model, trainable, label='Dual')
 
         model.to(device)
 

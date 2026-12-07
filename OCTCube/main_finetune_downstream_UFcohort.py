@@ -93,6 +93,10 @@ def get_args_parser():
 
     # New parameters
     parser.add_argument('--load_non_flash_attn_to_flash_attn', default=False, action='store_true', help='use focal loss')
+    parser.add_argument('--freeze_extractor', default=False, action='store_true',
+                        help='Freeze the pretrained feature extractor (every weight loaded from --finetune) '
+                             'and train only the freshly initialized classifier part (head.* and any other '
+                             'keys missing from the checkpoint). Requires --finetune.')
     parser.add_argument('--not_use_2d_aug', default=False, action='store_true', help='not use 2D augmentation')
     parser.add_argument('--not_print_logits', default=False, action='store_true', help='not print logits')
     parser.add_argument('--not_save_figs', default=False, action='store_true', help='not save figures')
@@ -732,6 +736,13 @@ def main(args):
 
                 # manually initialize fc layer
                 trunc_normal_(model.head.weight, std=2e-5)
+                if args.freeze_extractor:
+                    misc.freeze_pretrained_extractor(
+                        model, set(getattr(msg, 'missing_keys', [])) | {'head.weight', 'head.bias'},
+                        label=args.patient_dataset_type)
+            elif args.freeze_extractor and not args.eval:
+                raise ValueError('--freeze_extractor needs a pretrained --finetune checkpoint '
+                                 '(and is not supported for convnext_slivit)')
             model.to(device)
 
             model_without_ddp = model
@@ -1291,6 +1302,13 @@ def main(args):
 
             # manually initialize fc layer
             trunc_normal_(model.head.weight, std=2e-5)
+            if args.freeze_extractor:
+                misc.freeze_pretrained_extractor(
+                    model, set(getattr(msg, 'missing_keys', [])) | {'head.weight', 'head.bias'},
+                    label=args.patient_dataset_type)
+        elif args.freeze_extractor and not args.eval:
+            raise ValueError('--freeze_extractor needs a pretrained --finetune checkpoint '
+                             '(and is not supported for convnext_slivit)')
 
         model.to(device)
 

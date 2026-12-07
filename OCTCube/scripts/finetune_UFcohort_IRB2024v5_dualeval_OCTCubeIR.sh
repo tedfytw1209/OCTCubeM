@@ -29,7 +29,10 @@ TASK_MODE=${6:-"binary_cls"}
 SUBSETNUM=${7:-0} # 0, 500, 1000
 ADDCMD=${8:-""}
 EXTRA_ARGS="${@:9}"  # extra passthrough args, e.g. --wandb_tags late_fusion
-ADDCMD="EVAL"
+# Keep the finetune-time suffix (e.g. --freeze_extractor) in the output dir so
+# frozen-extractor evals don't overwrite full-finetune evals. It is NOT passed
+# to python: this is --eval only, the towers come from the checkpoints above.
+ADDCMD="${ADDCMD}EVAL"
 
 # "Easy" dual eval for the OCTCube-IR ablation set: no joint dual training --
 # just load the two independently fine-tuned, OCTCube-IR-initialized single

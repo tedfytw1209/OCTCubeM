@@ -252,7 +252,7 @@ def _load_tower_from_state_dict(model, checkpoint_model, is_3d, args, tower_name
     print(f"[{tower_name}] load_state_dict message: {msg}")
     print(f"[{tower_name}] missing keys: {msg.missing_keys}")
     print(f"[{tower_name}] unexpected keys: {msg.unexpected_keys}")
-    return model
+    return msg
 
 
 def load_octcubeir_dual_checkpoint(oct_model, fundus_model, finetune, args):
@@ -311,11 +311,15 @@ def load_octcubeir_dual_checkpoint(oct_model, fundus_model, finetune, args):
                     f"--mm_embed_dim {ckpt_out_dim} so the pretrained projection head "
                     f"loads instead of being dropped and randomly re-initialized.")
 
-    _load_tower_from_state_dict(oct_model, oct_sd, is_3d=True, args=args,
-                                tower_name='OCT/visual')
-    _load_tower_from_state_dict(fundus_model, fundus_sd, is_3d=False, args=args,
-                                tower_name='en-face/text')
-    return oct_model, fundus_model
+    oct_msg = _load_tower_from_state_dict(oct_model, oct_sd, is_3d=True, args=args,
+                                          tower_name='OCT/visual')
+    fundus_msg = _load_tower_from_state_dict(fundus_model, fundus_sd, is_3d=False, args=args,
+                                             tower_name='en-face/text')
+    # parameter names (relative to DualViT_OCTCubeIR_Classifier) that were NOT
+    # loaded from the checkpoint, used by --freeze_extractor
+    missing = ({f'vit_model_1.{k}' for k in oct_msg.missing_keys} |
+               {f'vit_model_2.{k}' for k in fundus_msg.missing_keys})
+    return oct_model, fundus_model, missing
 
 
 def get_args_parser():
@@ -330,6 +334,9 @@ def get_args_parser():
 
     # New parameters
     parser.add_argument('--load_non_flash_attn_to_flash_attn', default=False, action='store_true', help='use focal loss')
+    parser.add_argument('--freeze_extractor', default=False, action='store_true',
+                        help='Freeze both pretrained OCTCube-IR towers (everything loaded from --finetune) '
+                             'and train only the fusion classification_head. Requires --finetune.')
     parser.add_argument('--not_use_2d_aug', default=False, action='store_true', help='not use 2D augmentation')
     parser.add_argument('--not_print_logits', default=False, action='store_true', help='not print logits')
     parser.add_argument('--not_save_figs', default=False, action='store_true', help='not save figures')
@@ -791,7 +798,16 @@ def main(args):
     # ===== MODEL + CHECKPOINT LOADING follow retinal-COEM (OCTCube-IR) =====
     model = get_model(args.patient_dataset_type, args)
     if args.finetune and not args.eval:
-        load_octcubeir_dual_checkpoint(model.vit_model_1, model.vit_model_2, args.finetune, args)
+        _, _, tower_missing = load_octcubeir_dual_checkpoint(
+            model.vit_model_1, model.vit_model_2, args.finetune, args)
+        if args.freeze_extractor:
+            # both towers (incl. their pretrained CLIP projection heads) are frozen;
+            # train the fresh fusion classification_head (+ anything not in the ckpt)
+            trainable = {n for n, _ in model.named_parameters()
+                         if n.startswith('classification_head.')} | tower_missing
+            misc.freeze_pretrained_extractor(model, trainable, label='OCTCubeIR dual')
+    elif args.freeze_extractor and not args.eval:
+        raise ValueError('--freeze_extractor needs the OCTCube-IR --finetune checkpoint')
 
     model.to(device)
 

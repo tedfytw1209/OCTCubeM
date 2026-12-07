@@ -941,6 +941,39 @@ def str_to_int_list(arg):
     except ValueError:
         raise argparse.ArgumentTypeError("List of integers expected.")
 
+def freeze_pretrained_extractor(model, trainable_names, label=''):
+    """Freeze every parameter of `model` except those named in `trainable_names`.
+
+    Used by --freeze_extractor: callers pass the parameters that were NOT loaded
+    from the pretrained checkpoint (load_state_dict's missing_keys, plus any head
+    that is re-initialized after loading), so the pretrained feature extractor is
+    frozen and only the freshly initialized classifier part is trained.
+    Frozen params are skipped by lrd.param_groups_lrd, and checkpoints still save
+    the full state_dict.
+    """
+    trainable_names = set(trainable_names)
+    param_names = {n for n, _ in model.named_parameters()}
+    unknown = trainable_names - param_names
+    # missing_keys can include buffers; only parameters matter here
+    trainable_names &= param_names
+    if not trainable_names:
+        raise ValueError(f"--freeze_extractor{(' [' + label + ']') if label else ''}: "
+                         "no trainable parameters left (nothing freshly initialized). "
+                         f"Unmatched names: {sorted(unknown)}")
+    n_frozen, n_train = 0, 0
+    for name, param in model.named_parameters():
+        if name in trainable_names:
+            param.requires_grad = True
+            n_train += param.numel()
+        else:
+            param.requires_grad = False
+            n_frozen += param.numel()
+    tag = f" [{label}]" if label else ""
+    print(f"--freeze_extractor{tag}: frozen {n_frozen / 1e6:.2f}M params, "
+          f"training {n_train / 1e6:.4f}M params in: {sorted(trainable_names)}")
+    return model
+
+
 def add_weight_decay(model, weight_decay=1e-5, skip_list=(), bias_wd=False):
     decay = []
     no_decay = []

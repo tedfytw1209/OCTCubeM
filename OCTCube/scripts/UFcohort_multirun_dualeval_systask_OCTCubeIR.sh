@@ -57,5 +57,6 @@ do
     fi
 
     echo "sbatch $SCRIPT $DATASET $OCT_CKPT $FUNDUS_CKPT $NUM_CLASS $Eval_score $TASK_MODE $SUBSETNUM $ADDCMD --wandb_tags late_fusion"
-    sbatch $SCRIPT $DATASET $OCT_CKPT $FUNDUS_CKPT $NUM_CLASS $Eval_score $TASK_MODE $SUBSETNUM $ADDCMD --wandb_tags late_fusion
+    # "$ADDCMD" is quoted so an empty ADDCMD still occupies positional arg 8
+    sbatch $SCRIPT $DATASET $OCT_CKPT $FUNDUS_CKPT $NUM_CLASS $Eval_score $TASK_MODE $SUBSETNUM "$ADDCMD" --wandb_tags late_fusion
 done
