@@ -36,7 +36,15 @@
 #   DIABETES_SCRIPT=<per-task script>   script used for Diabetes_all_split only (e.g. DIABETES_SCRIPT=$SCRIPT to force 100 epochs,
 #                                       or scripts/finetune_UFcohort_IRB2024v5_diabete.sh = the 5-epoch OCTCube fine-tuning recipe)
 #   SBATCH_EXTRA="--time=120:00:00"     extra sbatch options for every job
-#   DRY_RUN=1                           print the sbatch lines only
+#   DRY_RUN=1                           print the sbatch lines only (all checks are still made)
+#
+# Every sbatch goes through scripts/slurm_guard.py, so the command can simply be re-run: a task whose job (same job
+# name) is queued/running, whose wandb run (project OCTCubeM, name = TASK with "/" -> "_" + "_<YYYYmmdd_HHMMSS>",
+# matched exactly, so --freeze_extractor and fine-tuning runs and DR / DR_binary are never confused) is running, or
+# which finished on wandb with test_auc_roc is skipped; failed/crashed runs are resubmitted. Submission stops when the
+# QOS limit would be exceeded. Re-run later to continue.
+#   GUARD=0 (plain sbatch)  GUARD_FORCE=1 (resubmit anyway)  GUARD_WANDB=0  GUARD_LIMIT=0  GUARD_ON_LIMIT=stop|wait|submit
+#   GUARD_MAX_GPUS/CPUS/JOBS  GUARD_GROUP_FRACTION  GUARD_PYTHON (default python3)  GUARD_WANDB_PYTHON (python with wandb)
 
 SCRIPT=${1:?"usage: bash $0 SCRIPT [MODEL] [Eval_score] [SUBSETNUM] [ADDCMD] [group: all|main|add|sys|todo_octcube_lp|todo_octcubeir_lp]"}
 MODEL=${2:-"flash_attn_vit_large_patch16"}
@@ -82,6 +90,47 @@ if [ -z "${DIABETES_SCRIPT:-}" ]; then
     esac
 fi
 read -r -a SB_EXTRA <<< "${SBATCH_EXTRA:-}"
+export DRY_RUN=${DRY_RUN:-0}
+
+# ---- submission guard (scripts/slurm_guard.py) -----------------------------------------------------------------------
+GUARD_PY=${GUARD_PY:-"$(dirname "$0")/slurm_guard.py"}
+guard() { "${GUARD_PYTHON:-python3}" "$GUARD_PY" "$@"; }
+rx_escape() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'; }
+G_SUB=0; G_FIN=0; G_RUN=0; G_HELD=0; G_FAIL=0; G_STOP=""
+guard_count() {  # $1 = exit code of slurm_guard.py; returns 1 when the launcher must stop
+    case "$1" in
+        0)  G_SUB=$((G_SUB + 1)) ;;
+        10) G_FIN=$((G_FIN + 1)) ;;
+        11) G_RUN=$((G_RUN + 1)) ;;
+        20) G_HELD=$((G_HELD + 1)); G_STOP="held by a SLURM limit"; return 1 ;;
+        40) G_FAIL=$((G_FAIL + 1)) ;;
+        *)  G_FAIL=$((G_FAIL + 1)); G_STOP="guard error (exit $1)"; return 1 ;;
+    esac
+}
+guard_summary() {
+    local verb=submitted; [ "$DRY_RUN" = "1" ] && verb="would submit"
+    local msg="SUMMARY: $verb $G_SUB | skipped finished $G_FIN | skipped running/queued $G_RUN | held by limit $G_HELD"
+    [ "$G_FAIL" -gt 0 ] && msg="$msg | failed $G_FAIL"
+    [ -n "$G_STOP" ] && msg="$msg | stopped early ($G_STOP): re-run this command later; finished and running tasks are skipped"
+    echo "$msg"
+}
+script_var() {  # <script> <var>: value of the first `var=value` line (quotes stripped)
+    sed -n "s/^$2=[\"']\{0,1\}\([^\"' ]*\).*/\1/p" "$1" 2>/dev/null | tr -d '\r' | head -1
+}
+task_of() {  # <per-task script> <STUDY> <TASK_MODE>: the script's TASK string, empty if its TASK= line is not known
+    local s=$1 study=$2 tmode=$3 line dt dst mt
+    line=$(grep -m1 '^TASK=' "$s" 2>/dev/null | tr -d '\r')
+    dt=$(script_var "$s" data_type); dst=$(script_var "$s" dataset_type); mt=$(script_var "$s" model_tag)
+    case "$line" in
+        'TASK=UFcohort_${STUDY}_${data_type}_${dataset_type}_subtr${SUBSETNUM}_${TASK_MODE}${ADDCMD}/')
+            echo "UFcohort_${study}_${dt}_${dst}_subtr${SUBSETNUM}_${tmode}${ADDCMD}/" ;;
+        'TASK=UFcohort_${STUDY}_${data_type}_${model_tag}_subtr${SUBSETNUM}_${TASK_MODE}${ADDCMD}/')
+            echo "UFcohort_${study}_${dt}_${mt}_subtr${SUBSETNUM}_${tmode}${ADDCMD}/" ;;
+        'TASK=UFcohort_${STUDY}_${data_type}_${dataset_type}_${model_tag}_subtr${SUBSETNUM}_${TASK_MODE}${ADDCMD}/')
+            echo "UFcohort_${study}_${dt}_${dst}_${mt}_subtr${SUBSETNUM}_${tmode}${ADDCMD}/" ;;
+    esac
+}
+SUBTAG=""; [ "$SUBSETNUM" != "0" ] && SUBTAG="_sub${SUBSETNUM}"
 
 for i in "${!DATASETS[@]}"
 do
@@ -90,10 +139,19 @@ do
     TASK_MODE="${TASK_MODES[$i]}"
     RUN_SCRIPT="$SCRIPT"
     if [ "$DATASET" = "Diabetes_all_split" ]; then RUN_SCRIPT="$DIABETES_SCRIPT"; fi
-    JOB="uf${JT}_${DATASET%_all_split}${LPTAG}"
-    # ADDCMD is intentionally unquoted (empty -> vanishes; it is the last positional argument of the per-task scripts)
-    echo "sbatch --job-name=$JOB ${SB_EXTRA[*]} $RUN_SCRIPT $DATASET $MODEL $NUM_CLASS $Eval_score $TASK_MODE $SUBSETNUM $ADDCMD"
-    if [ "${DRY_RUN:-0}" != "1" ]; then
-        sbatch --job-name=$JOB "${SB_EXTRA[@]}" $RUN_SCRIPT $DATASET $MODEL $NUM_CLASS $Eval_score $TASK_MODE $SUBSETNUM $ADDCMD
+    JOB="uf${JT}_${DATASET%_all_split}${LPTAG}${SUBTAG}"
+    # wandb run name = TASK with "." removed and "/" -> "_", + "_%Y%m%d_%H%M%S" (main_finetune_downstream_UFcohort*.py)
+    TASK=$(task_of "$RUN_SCRIPT" "$DATASET" "$TASK_MODE")
+    FILTER=()
+    if [ -n "$TASK" ]; then
+        WNAME=${TASK//./}; WNAME=${WNAME//\//_}
+        FILTER=(--wandb-project OCTCubeM --wandb-metric test_auc_roc --wandb-regex "^$(rx_escape "$WNAME")_[0-9]{8}_[0-9]{6}\$")
+    else
+        echo "WARNING: unknown TASK= template in $RUN_SCRIPT: wandb check disabled for $DATASET (SLURM job-name check only)" >&2
     fi
+    # ADDCMD is intentionally unquoted (empty -> vanishes; it is the last positional argument of the per-task scripts)
+    guard submit "${FILTER[@]}" -- sbatch --job-name=$JOB "${SB_EXTRA[@]}" $RUN_SCRIPT $DATASET $MODEL $NUM_CLASS $Eval_score $TASK_MODE $SUBSETNUM $ADDCMD
+    rc=$?
+    guard_count $rc || break
 done
+guard_summary
