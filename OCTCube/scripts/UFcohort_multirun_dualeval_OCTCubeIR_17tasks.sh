@@ -26,10 +26,10 @@
 # Every sbatch goes through scripts/slurm_guard.py, so the command can simply be re-run: a task whose job
 # (ufdual[_lp]_<task>) is queued/running, whose wandb eval run (project OCTCubeM, name = the eval OUTPUT_DIR with "."
 # removed and "/" -> "_", + "_<YYYYmmdd_HHMMSS>") is running, or which finished with test_auc_roc is skipped.
-# Submission stops when the QOS limit would be exceeded. Environment:
+# A task over a GUARD_MAX_* cap you set (none by default) is held and reported. Environment:
 #   DRY_RUN=1 (print only; all checks are still made)  CKPT_ROOT=<dir> (where the single-tower runs are, default below)
-#   GUARD=0 (plain sbatch)  GUARD_FORCE=1 (resubmit anyway)  GUARD_WANDB=0  GUARD_LIMIT=0  GUARD_ON_LIMIT=stop|wait|submit
-#   GUARD_MAX_GPUS/CPUS/JOBS  GUARD_GROUP_FRACTION  GUARD_PYTHON (default python3)  GUARD_WANDB_PYTHON (python with wandb)
+#   GUARD=0 (plain sbatch)  GUARD_FORCE=1 (resubmit anyway)  GUARD_WANDB=0  GUARD_LIMIT=0  GUARD_ON_LIMIT=hold|wait
+#   GUARD_MAX_GPUS/CPUS/MEM/JOBS/SUBMIT (caps you set; none = no limit)  GUARD_PYTHON (default python3)  GUARD_WANDB_PYTHON (python with wandb)
 
 SCRIPT=${1:-"scripts/finetune_UFcohort_IRB2024v5_dualeval_OCTCubeIR.sh"}
 Eval_score=${2:-"AUC"}
@@ -67,6 +67,7 @@ case "$ADDCMD" in *freeze_extractor*) LPTAG="_lp" ;; esac
 # ---- submission guard (scripts/slurm_guard.py) -----------------------------------------------------------------------
 GUARD_PY=${GUARD_PY:-"$(dirname "$0")/slurm_guard.py"}
 guard() { "${GUARD_PYTHON:-python3}" "$GUARD_PY" "$@"; }
+export GUARD_RUN_ID="run$$-$(date +%s)"   # one id per launcher run: GUARD_MAX_SUBMIT and DRY_RUN totals count this run only
 rx_escape() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'; }
 G_SUB=0; G_FIN=0; G_RUN=0; G_HELD=0; G_FAIL=0; G_STOP=""; N_NOCKPT=0
 guard_count() {  # $1 = exit code of slurm_guard.py; returns 1 when the launcher must stop
@@ -74,15 +75,16 @@ guard_count() {  # $1 = exit code of slurm_guard.py; returns 1 when the launcher
         0)  G_SUB=$((G_SUB + 1)) ;;
         10) G_FIN=$((G_FIN + 1)) ;;
         11) G_RUN=$((G_RUN + 1)) ;;
-        20) G_HELD=$((G_HELD + 1)); G_STOP="held by a SLURM limit"; return 1 ;;
+        20) G_HELD=$((G_HELD + 1)) ;;   # over a GUARD_MAX_* cap you set: reported, go on with the next task
         40) G_FAIL=$((G_FAIL + 1)) ;;
         *)  G_FAIL=$((G_FAIL + 1)); G_STOP="guard error (exit $1)"; return 1 ;;
     esac
 }
 guard_summary() {
     local verb=submitted; [ "$DRY_RUN" = "1" ] && verb="would submit"
-    local msg="SUMMARY: $verb $G_SUB | skipped finished $G_FIN | skipped running/queued $G_RUN | held by limit $G_HELD | checkpoints missing $N_NOCKPT"
+    local msg="SUMMARY: $verb $G_SUB | skipped finished $G_FIN | skipped running/queued $G_RUN | held by cap $G_HELD | checkpoints missing $N_NOCKPT"
     [ "$G_FAIL" -gt 0 ] && msg="$msg | failed $G_FAIL"
+    [ "$G_HELD" -gt 0 ] && msg="$msg | held tasks: re-run this command later (or raise the cap)"
     [ -n "$G_STOP" ] && msg="$msg | stopped early ($G_STOP)"
     [ -n "$G_STOP" ] || [ "$N_NOCKPT" -gt 0 ] && msg="$msg | re-run this command later; finished and running tasks are skipped"
     echo "$msg"

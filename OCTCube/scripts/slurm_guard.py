@@ -6,30 +6,40 @@ Before an experiment is (re)submitted it checks
   2. wandb   - a matching run is running                                       -> skip (exit 11)
                a matching run is finished (and has one of --wandb-metric)      -> skip (exit 10)
   3. files   - every --done-glob matches an existing file                      -> skip (exit 10)
-and, for `submit`, that the new job still fits the QOS limits of the group / user
-(sacctmgr GrpTRES, MaxTRESPU, GrpSubmitJobs, MaxSubmitJobsPU + optional personal caps).
+A skipped task submits nothing and adds nothing to any count.
+
+Resource caps are opt-in: you set them on the command line. No QOS or group limit is read. Without a GUARD_MAX_*
+variable every task that is not finished or running is submitted, and SLURM queues whatever does not fit yet.
+  GUARD_MAX_GPUS=N  GUARD_MAX_CPUS=N  GUARD_MAX_MEM=SIZE (e.g. 1500G)  GUARD_MAX_JOBS=N
+      cap on the total of YOUR jobs in SLURM (all partitions, running + pending) plus the new job. Pending jobs
+      that cannot start by themselves (DependencyNeverSatisfied, held, launch failed, bad constraints, invalid
+      account/QOS) are not counted.
+  GUARD_MAX_SUBMIT=N
+      at most N new jobs from this command (one launcher run); jobs already in SLURM do not count.
+  A task over a cap is HELD (exit 20); the launchers report it and go on with the next task.
+  e.g.  GUARD_MAX_GPUS=8 bash <launcher> ...        GUARD_MAX_SUBMIT=5 bash <launcher> ...
 
 Usage
   slurm_guard.py submit [guard options] -- sbatch <sbatch args...>   check, then run the sbatch command
   slurm_guard.py check  [guard options] --job-name N                 skip-check only (tasks run inline in one job)
-  slurm_guard.py limits [--qos Q] [--request gpu=1,cpu=16,mem=192G]  diagnostics: raw sacctmgr/squeue output,
-                                                                    parsed limits, usage and decision
+  slurm_guard.py limits [--request gpu=1,cpu=16,mem=192G]            diagnostics: your jobs in SLURM, the caps set
+                                                                    in the environment, decision for a request
 Guard options
   --wandb-project P  --wandb-entity E  --wandb-regex R (on the run display name)
   --wandb-config k=v (repeatable, exact match)  --wandb-metric K (repeatable; a finished run counts only if its
   summary has a non-null value for one of them)  --wandb-running-only (finished wandb runs are ignored)
-  --done-glob G (repeatable)  --job-name N  --qos Q  --print-jobid  --wandb-timeout S
+  --done-glob G (repeatable)  --job-name N  --print-jobid  --wandb-timeout S   (--qos is accepted and ignored)
 Exit codes
   0 submitted / would submit / (check) should run    10 skipped: finished    11 skipped: queued or running
-  20 held by a limit    30 guard error    40 sbatch failed
+  20 held by a GUARD_MAX_* cap    30 guard error    40 sbatch failed
 Environment
-  GUARD=0 bypass everything        GUARD_FORCE=1 ignore the skip checks (limits still apply)
-  GUARD_WANDB=0 no wandb check     GUARD_LIMIT=0 no limit check     DRY_RUN=1 check only, print WOULD SUBMIT
-  GUARD_ON_LIMIT=stop|wait|submit (default stop)   GUARD_POLL=300 (seconds, wait mode)
-  GUARD_GROUP_FRACTION=1.0 (use at most this fraction of the group limits)
-  GUARD_MAX_GPUS / GUARD_MAX_CPUS / GUARD_MAX_JOBS  personal caps (your running + pending jobs in the QOS)
-  GUARD_QOS  default QOS            GUARD_WANDB_PYTHON  interpreter that can `import wandb`
-  WANDB_ENTITY  default wandb entity
+  GUARD=0 bypass everything        GUARD_FORCE=1 ignore the skip checks (caps still apply)
+  GUARD_WANDB=0 no wandb check     GUARD_LIMIT=0 ignore the GUARD_MAX_* caps
+  DRY_RUN=1 check only, print WOULD SUBMIT; the jobs a dry run would submit are added up, so caps act as for real
+  GUARD_ON_LIMIT=hold|wait (default hold)   GUARD_POLL=300 (seconds between checks in wait mode)
+  GUARD_RUN_ID  names "this command" for GUARD_MAX_SUBMIT and the DRY_RUN totals; the launchers set a new one per run
+                (direct calls default to the process group)
+  GUARD_WANDB_PYTHON  interpreter that can `import wandb`    WANDB_ENTITY  default wandb entity
 
 Standard library only; runs on Python 3.6+. wandb is queried in a subprocess with an interpreter that can
 import it, so the guard itself may run with the system python3.
@@ -42,6 +52,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 
 EXIT_OK = 0
@@ -398,17 +409,22 @@ def parse_request_string(s):
             continue
         k, v = part.split('=', 1)
         k = k.strip().lower()
-        if k in ('gpu', 'gpus', 'gres/gpu'):
-            req['gpu'] = int(v)
-        elif k in ('cpu', 'cpus'):
-            req['cpu'] = int(v)
-        elif k == 'mem':
+        try:
+            if k in ('gpu', 'gpus', 'gres/gpu'):
+                req['gpu'] = int(v)
+            elif k in ('cpu', 'cpus'):
+                req['cpu'] = int(v)
+        except ValueError:
+            raise GuardError('--request {}={!r} is not an integer'.format(k, v))
+        if k == 'mem':
             req['mem'] = parse_mem_mb(v)
+            if req['mem'] is None:
+                raise GuardError('--request mem={!r} is not a memory size such as 96G'.format(v))
     return req
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# SLURM: job-name check, limits, usage
+# SLURM: job-name check, TRES parsing
 # ---------------------------------------------------------------------------------------------------------------------
 def slurm_active_jobs(user):
     """[(jobid, state, name)] of the user's jobs in an active state. Raises GuardError."""
@@ -462,45 +478,45 @@ def parse_tres(s):
     return res
 
 
-QOS_FORMATS = ['GrpTRES,MaxTRESPU,GrpSubmitJobs,MaxSubmitJobsPU,MaxJobsPU',
-               'GrpTRES,MaxTRESPU,GrpSubmit,MaxSubmitPU,MaxJobsPU',
-               'GrpTRES,MaxTRESPU']
+# ---------------------------------------------------------------------------------------------------------------------
+# resource caps: set by the user (GUARD_MAX_*), checked against the user's own jobs. No QOS / group limit is used.
+# ---------------------------------------------------------------------------------------------------------------------
+CAP_ENVS = (('gpu', 'GUARD_MAX_GPUS'), ('cpu', 'GUARD_MAX_CPUS'), ('mem', 'GUARD_MAX_MEM'),
+            ('jobs', 'GUARD_MAX_JOBS'), ('submit', 'GUARD_MAX_SUBMIT'))
+USAGE_CAPS = ('gpu', 'cpu', 'mem', 'jobs')
+# pending reasons of jobs that cannot start by themselves: such jobs are not counted as usage
+NEVER_START = {'dependencyneversatisfied', 'jobheldadmin', 'jobhelduser', 'launchfailedrequeuedheld',
+               'badconstraints', 'invalidaccount', 'invalidqos'}
 
 
-def qos_limits(qos, raw=None):
-    """{'grp':{...}, 'pu':{...}, 'grp_submit', 'pu_submit', 'pu_jobs', 'found': bool}."""
-    lim = {'grp': {}, 'pu': {}, 'grp_submit': None, 'pu_submit': None, 'pu_jobs': None, 'found': False,
-           'error': None}
-    last_err = ''
-    for fmt in QOS_FORMATS:
-        cmd = ['sacctmgr', '-nP', 'show', 'qos', 'names=' + qos, 'format=' + fmt]
-        rc, out, err = run_cmd(cmd, timeout=60)
-        if raw is not None:
-            raw.append(('$ ' + ' '.join(shlex.quote(c) for c in cmd), rc, out, err))
-        if rc == 127:
-            lim['error'] = 'sacctmgr not found'
-            return lim
-        if rc != 0:
-            last_err = err.strip()
+def norm_reason(r):
+    return re.sub(r'[^a-z]', '', (r or '').lower())
+
+
+def get_caps():
+    """{'gpu', 'cpu', 'mem' (MB), 'jobs', 'submit'} for the GUARD_MAX_* variables that are set."""
+    caps = {}
+    for key, env in CAP_ENVS:
+        v = os.environ.get(env, '').strip()
+        if not v:
             continue
-        lines = [ln for ln in out.splitlines() if ln.strip()]
-        if not lines:
-            lim['error'] = 'QOS {} not found by sacctmgr (or no permission to read it)'.format(qos)
-            return lim
-        f = lines[0].split('|')
-        lim['grp'] = parse_tres(f[0]) if len(f) > 0 else {}
-        lim['pu'] = parse_tres(f[1]) if len(f) > 1 else {}
-        lim['grp_submit'] = first_int(f[2]) if len(f) > 2 else None
-        lim['pu_submit'] = first_int(f[3]) if len(f) > 3 else None
-        lim['pu_jobs'] = first_int(f[4]) if len(f) > 4 else None
-        lim['found'] = bool(lim['grp'] or lim['pu'] or lim['grp_submit'] or lim['pu_submit'] or lim['pu_jobs'])
-        return lim
-    lim['error'] = 'sacctmgr failed: ' + last_err
-    return lim
+        if key == 'mem':
+            m = parse_mem_mb(v, default_unit='G')
+            if m is None or m < 0:
+                raise GuardError('{}={!r} is not a memory size such as 1500G'.format(env, v))
+            caps[key] = m
+            continue
+        try:
+            caps[key] = int(v)
+        except ValueError:
+            raise GuardError('{}={!r} is not an integer'.format(env, v))
+        if caps[key] < 0:
+            raise GuardError('{}={!r} must not be negative'.format(env, v))
+    return caps
 
 
-def _fallback_rows(qos, raw=None):
-    cmd = ['squeue', '-h', '-r', '-q', qos, '-t', 'PD,R,CF', '-o', '%i|%u|%t|%C|%m|%b|%D']
+def _fallback_rows(user, raw=None):
+    cmd = ['squeue', '-h', '-r', '-u', user, '-t', 'PD,R,CF', '-o', '%i|%t|%C|%m|%b|%D']
     rc, out, err = run_cmd(cmd)
     if raw is not None:
         raw.append(('$ ' + ' '.join(shlex.quote(c) for c in cmd), rc, out, err))
@@ -509,44 +525,43 @@ def _fallback_rows(qos, raw=None):
     rows = {}
     for line in out.splitlines():
         p = line.split('|')
-        if len(p) < 6:
+        if len(p) < 5:
             continue
-        jid, user, st = p[0].strip(), p[1].strip(), p[2].strip()
-        nodes = first_int(p[6], 1) if len(p) > 6 else 1
-        cpu = first_int(p[3], 0)
-        mem_node = parse_mem_mb(p[4].strip()) if p[4].strip() else None
-        gres = p[5].strip()
+        jid, st = p[0].strip(), p[1].strip()
+        nodes = first_int(p[5], 1) if len(p) > 5 else 1
+        cpu = first_int(p[2], 0)
+        mem_node = parse_mem_mb(p[3].strip()) if p[3].strip() else None
+        gres = p[4].strip()
         gpu = 0 if gres in ('', 'N/A', '(null)') else (gpus_from_spec(gres.replace('gres:', 'gres/')) or 0) * nodes
-        rows[jid] = (user, st, {'cpu': cpu, 'mem': (mem_node * nodes) if mem_node is not None else 0, 'gpu': gpu})
+        rows[jid] = (st, {'cpu': cpu, 'mem': (mem_node * nodes) if mem_node is not None else 0, 'gpu': gpu})
     return rows, ''
 
 
-def qos_usage(qos, user, raw=None):
-    """Running + pending usage in the QOS (array tasks expanded) for the group and for `user`."""
-    usage = {'group': {'gpu': 0, 'cpu': 0, 'mem': 0.0}, 'user': {'gpu': 0, 'cpu': 0, 'mem': 0.0},
-             'group_jobs': 0, 'user_jobs': 0, 'source': 'tres-alloc', 'warnings': []}
-    cmd = ['squeue', '-h', '-r', '-q', qos, '-t', 'PD,R,CF', '-O',
-           'JobID:30,UserName:30,StateCompact:6,tres-alloc:300']
+def user_usage(user, raw=None):
+    """Resources of the user's own jobs in SLURM (all partitions and QOS, array tasks expanded), running or pending.
+    Pending jobs that cannot start by themselves are listed in 'ignored' and not counted."""
+    usage = {'gpu': 0, 'cpu': 0, 'mem': 0.0, 'jobs': 0, 'source': 'tres-alloc', 'warnings': [], 'ignored': []}
+    cmd = ['squeue', '-h', '-r', '-u', user, '-t', 'PD,R,CF', '-O', 'JobID:30,StateCompact:6,tres-alloc:300']
     rc, out, err = run_cmd(cmd)
     if raw is not None:
         raw.append(('$ ' + ' '.join(shlex.quote(c) for c in cmd), rc, out, err))
-    rows = {}
-    missing = []
     if rc == 127:
         raise GuardError('squeue not found')
+    rows = {}
+    missing = []
     if rc == 0:
         for line in out.splitlines():
-            t = line.split(None, 3)
-            if len(t) < 3:
+            t = line.split(None, 2)
+            if len(t) < 2:
                 continue
-            jid, u, st = t[0], t[1], t[2]
-            tres = t[3].strip() if len(t) > 3 else ''
+            jid, st = t[0], t[1]
+            tres = t[2].strip() if len(t) > 2 else ''
             parsed = parse_tres(tres) if tres and tres not in ('(null)', 'N/A') else {}
             if not parsed:
                 missing.append(jid)
-            rows[jid] = (u, st, parsed)
+            rows[jid] = (st, parsed)
     if rc != 0 or missing:
-        fb, fb_err = _fallback_rows(qos, raw)
+        fb, fb_err = _fallback_rows(user, raw)
         if fb is None:
             if rc != 0:
                 raise GuardError('squeue usage query failed: {} / fallback: {}'.format(err.strip(), fb_err))
@@ -562,96 +577,125 @@ def qos_usage(qos, user, raw=None):
                     if jid in fb:
                         rows[jid] = fb[jid]
             usage['warnings'].append('fallback memory figure is %m x nodes (may be per-CPU for --mem-per-cpu jobs)')
-    for jid, (u, st, res) in rows.items():
-        usage['group_jobs'] += 1
-        mine = (u == user)
-        if mine:
-            usage['user_jobs'] += 1
+    reasons = {}
+    if any(st == 'PD' for st, _ in rows.values()):
+        cmd = ['squeue', '-h', '-r', '-u', user, '-t', 'PD', '-o', '%i|%r']
+        rc, out, err = run_cmd(cmd)
+        if raw is not None:
+            raw.append(('$ ' + ' '.join(shlex.quote(c) for c in cmd), rc, out, err))
+        if rc == 0:
+            for line in out.splitlines():
+                p = line.split('|', 1)
+                if len(p) == 2:
+                    reasons[p[0].strip()] = p[1].strip()
+        else:
+            usage['warnings'].append('pending reasons not available ({}): every pending job is counted'.format(
+                err.strip()[:80]))
+    for jid in sorted(rows):
+        st, res = rows[jid]
+        if st == 'PD' and norm_reason(reasons.get(jid)) in NEVER_START:
+            usage['ignored'].append('{} ({})'.format(jid, reasons.get(jid)))
+            continue
+        usage['jobs'] += 1
         for k in ('gpu', 'cpu', 'mem'):
-            v = res.get(k) or 0
-            usage['group'][k] += v
-            if mine:
-                usage['user'][k] += v
+            usage[k] += res.get(k) or 0
     return usage
 
 
-def get_caps():
-    caps = {}
-    for key, env in (('gpu', 'GUARD_MAX_GPUS'), ('cpu', 'GUARD_MAX_CPUS'), ('jobs', 'GUARD_MAX_JOBS')):
-        v = os.environ.get(env, '').strip()
-        if v:
-            try:
-                caps[key] = int(v)
-            except ValueError:
-                raise GuardError('{}={!r} is not an integer'.format(env, v))
-    return caps
+def empty_usage():
+    return {'gpu': 0, 'cpu': 0, 'mem': 0.0, 'jobs': 0, 'source': 'none', 'warnings': [], 'ignored': []}
 
 
-def evaluate_limits(req, lim, usage, caps, frac):
+# per-command ledger: jobs submitted by this command (GUARD_MAX_SUBMIT) and jobs a DRY_RUN would submit (so the caps
+# act in a dry run as they would for real). "This command" = the launcher's process group (bash gives every command
+# typed at the prompt its own group), or GUARD_RUN_ID.
+def ledger_path():
+    rid = os.environ.get('GUARD_RUN_ID', '').strip()
+    if not rid:
+        try:
+            pid = os.getpgrp()
+        except AttributeError:          # Windows (local tests)
+            pid = os.getppid()
+        rid = str(pid)
+        try:
+            with open('/proc/{}/stat'.format(pid)) as f:
+                rid += '-' + f.read().rsplit(')', 1)[1].split()[19]   # start time: a reused pid gets a new file
+        except (IOError, OSError, IndexError):
+            pass
+    user = re.sub(r'[^\w.-]', '_', current_user())
+    return os.path.join(tempfile.gettempdir(), 'slurm_guard_{}_{}.json'.format(user, re.sub(r'[^\w.-]', '_', rid)))
+
+
+def ledger_read(path):
+    d = {}
+    if path:
+        try:
+            with open(path) as f:
+                d = json.load(f)
+        except (IOError, OSError, ValueError):
+            d = {}
+    if not isinstance(d, dict):
+        d = {}
+    d.setdefault('submitted', 0)
+    d.setdefault('dry', {'gpu': 0, 'cpu': 0, 'mem': 0.0, 'jobs': 0})
+    return d
+
+
+def ledger_add(path, req, dry):
+    d = ledger_read(path)
+    d['submitted'] += 1
+    if dry:
+        for k in ('gpu', 'cpu', 'mem'):
+            d['dry'][k] = d['dry'].get(k, 0) + (req.get(k) or 0)
+        d['dry']['jobs'] = d['dry'].get('jobs', 0) + 1
+    try:
+        tmp = path + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(d, f)
+        os.replace(tmp, path)
+    except (IOError, OSError) as e:
+        note('cannot write {}: {} (GUARD_MAX_SUBMIT / DRY_RUN totals may be too low)'.format(path, e))
+    pattern = os.path.join(os.path.dirname(path), 'slurm_guard_{}_*.json'.format(re.sub(r'[^\w.-]', '_',
+                                                                                        current_user())))
+    for old in glob.glob(pattern):      # tidy up the files of earlier commands (older than 2 days)
+        try:
+            if time.time() - os.path.getmtime(old) > 2 * 86400:
+                os.remove(old)
+        except OSError:
+            pass
+
+
+def evaluate_caps(req, usage, caps, led, dry):
     """Returns (violations, never_fits, checks) where checks is a list of human-readable 'a + b <= c' lines."""
     viol = []
     never = []
     checks = []
-    for res in ('gpu', 'cpu', 'mem'):
-        r = req.get(res)
-        if r is None:
+    pend = led['dry'] if dry else {}
+    for res, env in CAP_ENVS:
+        if res not in caps or res not in USAGE_CAPS:
             continue
-        L = lim['grp'].get(res)
-        if L is not None:
-            allowed = L * frac
-            used = usage['group'][res]
-            ok = used + r <= allowed + 1e-9
-            line = 'group {}: {} used + {} requested {} {}{}'.format(
-                res, fmt_val(res, used), fmt_val(res, r), '<=' if ok else '>', fmt_val(res, allowed),
-                '' if frac == 1.0 else ' ({:g} x GrpTRES {})'.format(frac, fmt_val(res, L)))
-            checks.append(line)
-            if not ok:
-                viol.append(line)
-                if r > allowed:
-                    never.append(line)
-        L = lim['pu'].get(res)
-        if L is not None:
-            used = usage['user'][res]
-            ok = used + r <= L + 1e-9
-            line = 'your {} (QOS MaxTRESPU): {} + {} {} {}'.format(res, fmt_val(res, used), fmt_val(res, r),
-                                                                 '<=' if ok else '>', fmt_val(res, L))
-            checks.append(line)
-            if not ok:
-                viol.append(line)
-                if r > L:
-                    never.append(line)
-    if lim.get('grp_submit') is not None:
-        ok = usage['group_jobs'] + 1 <= lim['grp_submit']
-        line = 'group jobs (GrpSubmitJobs): {} + 1 {} {}'.format(usage['group_jobs'], '<=' if ok else '>',
-                                                                 lim['grp_submit'])
+        cap = caps[res]
+        r = 1 if res == 'jobs' else (req.get(res) or 0)
+        used = usage[res]
+        more = pend.get(res) or 0
+        ok = used + more + r <= cap + 1e-9
+        line = 'your {} ({}): {} in SLURM{} + {} new {} {}'.format(
+            res, env, fmt_val(res, used), ' + {} this DRY_RUN would submit'.format(fmt_val(res, more)) if more else '',
+            fmt_val(res, r), '<=' if ok else '>', fmt_val(res, cap))
         checks.append(line)
         if not ok:
             viol.append(line)
-    if lim.get('pu_submit') is not None:
-        ok = usage['user_jobs'] + 1 <= lim['pu_submit']
-        line = 'your jobs (MaxSubmitJobsPU): {} + 1 {} {}'.format(usage['user_jobs'], '<=' if ok else '>',
-                                                                 lim['pu_submit'])
+            if r > cap:
+                never.append(line)
+    if 'submit' in caps:
+        n = led['submitted']
+        ok = n + 1 <= caps['submit']
+        line = 'jobs {} by this command (GUARD_MAX_SUBMIT): {} + 1 {} {}'.format(
+            'it would submit' if dry else 'submitted', n, '<=' if ok else '>', caps['submit'])
         checks.append(line)
         if not ok:
             viol.append(line)
-    for res, env in (('gpu', 'GUARD_MAX_GPUS'), ('cpu', 'GUARD_MAX_CPUS')):
-        if res in caps:
-            used = usage['user'][res]
-            r = req.get(res) or 0
-            ok = used + r <= caps[res]
-            line = 'your {} ({}): {} + {} {} {}'.format(res, env, fmt_val(res, used), fmt_val(res, r),
-                                                        '<=' if ok else '>', caps[res])
-            checks.append(line)
-            if not ok:
-                viol.append(line)
-                if r > caps[res]:
-                    never.append(line)
-    if 'jobs' in caps:
-        ok = usage['user_jobs'] + 1 <= caps['jobs']
-        line = 'your jobs (GUARD_MAX_JOBS): {} + 1 {} {}'.format(usage['user_jobs'], '<=' if ok else '>', caps['jobs'])
-        checks.append(line)
-        if not ok:
-            viol.append(line)
+            never.append(line)          # waiting cannot free this one
     return viol, never, checks
 
 
@@ -912,7 +956,7 @@ def cmd_submit(a, sb_argv):
     slurm_ok = which('squeue') is not None
     if not slurm_ok:
         if dry:
-            note('squeue not found: SLURM checks (job-name, QOS usage) were NOT evaluated (DRY_RUN)')
+            note('squeue not found: SLURM checks (job name, your jobs for the caps) were NOT evaluated (DRY_RUN)')
         else:
             raise GuardError('squeue not found on PATH: cannot check SLURM (run on a login node, or GUARD=0)')
     sk = skip_checks(a, job, dry, slurm_ok)
@@ -921,67 +965,69 @@ def cmd_submit(a, sb_argv):
         decision(job, 'SKIP', reason)
         emit_jobid(a, jid if code == EXIT_RUNNING else '')
         return code
-    # limits
+    # caps (only those the user set)
+    caps = get_caps() if env_on('GUARD_LIMIT') else {}
     limit_info = ''
-    if env_on('GUARD_LIMIT') and slurm_ok:
-        qos = a.qos or sb.qos or os.environ.get('GUARD_QOS')
+    req = None
+    led_path = None
+    if caps:
         req = compute_request(sb.opts)
         for n in req['notes']:
             note(n)
-        mode = os.environ.get('GUARD_ON_LIMIT', 'stop').strip().lower()
-        if mode not in ('stop', 'wait', 'submit'):
-            raise GuardError('GUARD_ON_LIMIT must be stop, wait or submit (got {!r})'.format(mode))
-        poll = int(float(os.environ.get('GUARD_POLL', '300')))
-        frac = float(os.environ.get('GUARD_GROUP_FRACTION', '1.0'))
-        caps = get_caps()
-        lim = qos_limits(qos) if qos else {'grp': {}, 'pu': {}, 'grp_submit': None, 'pu_submit': None,
-                                            'pu_jobs': None, 'found': False, 'error': 'no QOS known'}
-        if not lim['found'] and not caps:
-            warn('NO SLURM LIMIT COULD BE DETERMINED (QOS {}: {}; no GUARD_MAX_* set) - submitting without a '
-                 'limit check'.format(qos or '?', lim.get('error') or 'no limits set'))
-            limit_info = 'no limit known'
-        else:
-            if not lim['found']:
-                note('QOS {}: {} - only the GUARD_MAX_* caps are applied'.format(qos or '?', lim.get('error')))
-            waited = 0
-            while True:
-                usage = qos_usage(qos, current_user()) if qos else {
-                    'group': {'gpu': 0, 'cpu': 0, 'mem': 0.0}, 'user': {'gpu': 0, 'cpu': 0, 'mem': 0.0},
-                    'group_jobs': 0, 'user_jobs': 0, 'source': 'none', 'warnings': ['no QOS: usage unknown']}
-                for w in usage['warnings']:
-                    note(w)
-                viol, never, checks = evaluate_limits(req, lim, usage, caps, frac)
-                req_s = 'request gpu={} cpu={} mem={}'.format(req['gpu'], req['cpu'], fmt_mem(req['mem']))
-                if not viol:
-                    limit_info = 'QOS {}: {}; {}'.format(qos, req_s, '; '.join(checks) if checks else 'no applicable limit')
-                    break
-                if mode == 'submit':
-                    warn('limit exceeded but GUARD_ON_LIMIT=submit: ' + '; '.join(viol))
-                    limit_info = 'LIMIT EXCEEDED, submitted anyway (GUARD_ON_LIMIT=submit): ' + '; '.join(viol)
-                    break
-                if mode == 'wait' and not never and not dry:
-                    note('limit reached ({}); waiting {} s (waited {} s so far, GUARD_ON_LIMIT=wait)'.format(
-                        '; '.join(viol), poll, waited))
-                    time.sleep(poll)
-                    waited += poll
-                    if job:   # the job may have been submitted by someone else meanwhile
-                        for jid, st, name in slurm_active_jobs(current_user()):
-                            if name == job and not env_true('GUARD_FORCE'):
-                                decision(job, 'SKIP', 'queued/running in SLURM (job {}, state {})'.format(jid, st))
-                                emit_jobid(a, jid)
-                                return EXIT_RUNNING
-                    continue
-                extra = ''
-                if never:
-                    extra = ' (the request alone exceeds the limit, it can never fit)'
-                elif mode == 'wait' and dry:
-                    extra = ' (DRY_RUN: would wait)'
-                decision(job, 'HELD by limit', 'QOS {}, {}: {}{}'.format(qos, req_s, '; '.join(viol), extra))
-                emit_jobid(a, '')
-                return EXIT_LIMIT
-    elif not env_on('GUARD_LIMIT'):
-        limit_info = 'GUARD_LIMIT=0'
-    return run_sbatch(a, sb_argv, job, dry, limit_info)
+        mode = os.environ.get('GUARD_ON_LIMIT', 'hold').strip().lower()
+        if mode == 'stop':
+            mode = 'hold'
+        if mode not in ('hold', 'wait'):
+            raise GuardError('GUARD_ON_LIMIT must be hold or wait (got {!r}); to submit without a cap leave the '
+                             'GUARD_MAX_* variables unset'.format(mode))
+        poll = 300
+        if mode == 'wait':
+            try:
+                poll = int(float(os.environ.get('GUARD_POLL', '300')))
+            except ValueError:
+                raise GuardError('GUARD_POLL={!r} is not a number of seconds'.format(os.environ.get('GUARD_POLL')))
+        led_path = ledger_path()
+        req_s = 'request gpu={} cpu={} mem={}'.format(req['gpu'], req['cpu'], fmt_mem(req['mem']))
+        waited = 0
+        while True:
+            usage = empty_usage()
+            if any(k in caps for k in USAGE_CAPS):
+                if slurm_ok:
+                    usage = user_usage(current_user())
+                else:
+                    usage['warnings'].append('squeue not found: your jobs in SLURM counted as 0 (DRY_RUN)')
+            for w in usage['warnings']:
+                note(w)
+            viol, never, checks = evaluate_caps(req, usage, caps, ledger_read(led_path), dry)
+            if viol and usage['ignored']:
+                note('not counted (pending, cannot start by themselves): ' + ', '.join(usage['ignored']))
+            if not viol:
+                limit_info = '{}; {}'.format(req_s, '; '.join(checks))
+                break
+            if mode == 'wait' and not never and not dry:
+                note('cap reached ({}); waiting {} s (waited {} s so far, GUARD_ON_LIMIT=wait)'.format(
+                    '; '.join(viol), poll, waited))
+                time.sleep(poll)
+                waited += poll
+                if job:   # the job may have been submitted by someone else meanwhile
+                    for jid, st, name in slurm_active_jobs(current_user()):
+                        if name == job and not env_true('GUARD_FORCE'):
+                            decision(job, 'SKIP', 'queued/running in SLURM (job {}, state {})'.format(jid, st))
+                            emit_jobid(a, jid)
+                            return EXIT_RUNNING
+                continue
+            extra = ''
+            if any(v.startswith('your ') for v in never):
+                extra = ' (the request alone is over the cap, it can never fit)'
+            elif mode == 'wait' and dry and not never:
+                extra = ' (DRY_RUN: would wait)'
+            decision(job, 'HELD by cap', '{}: {}{}'.format(req_s, '; '.join(viol), extra))
+            emit_jobid(a, '')
+            return EXIT_LIMIT
+    rc = run_sbatch(a, sb_argv, job, dry, limit_info)
+    if rc == EXIT_OK and caps:
+        ledger_add(led_path, req, dry)
+    return rc
 
 
 def run_sbatch(a, sb_argv, job, dry, info):
@@ -1034,15 +1080,14 @@ def cmd_check(a):
 
 
 def cmd_limits(a):
-    qos = a.qos or os.environ.get('GUARD_QOS')
-    if not qos:
-        raise GuardError('limits needs --qos (or GUARD_QOS)')
+    if a.qos:
+        note('--qos is ignored: QOS and group limits are not used; set GUARD_MAX_* caps instead')
+    user = current_user()
     raw = []
-    lim = qos_limits(qos, raw)
     usage = None
     err = None
     try:
-        usage = qos_usage(qos, current_user(), raw)
+        usage = user_usage(user, raw)
     except GuardError as e:
         err = str(e)
     print('==== raw command output ====')
@@ -1056,33 +1101,32 @@ def cmd_limits(a):
             print('  | ... ({} more lines)'.format(len(lines) - 200))
         if e.strip():
             print('  stderr: ' + e.strip())
-    print('==== parsed ====')
-    print('QOS {}: found={} error={}'.format(qos, lim['found'], lim.get('error')))
-    print('  GrpTRES   : ' + ', '.join('{}={}'.format(k, fmt_val(k, v)) for k, v in sorted(lim['grp'].items())))
-    print('  MaxTRESPU : ' + ', '.join('{}={}'.format(k, fmt_val(k, v)) for k, v in sorted(lim['pu'].items())))
-    print('  GrpSubmitJobs={} MaxSubmitJobsPU={} MaxJobsPU={} (MaxJobsPU is shown only, not enforced)'.format(
-        lim['grp_submit'], lim['pu_submit'], lim['pu_jobs']))
-    caps = get_caps()
-    frac = float(os.environ.get('GUARD_GROUP_FRACTION', '1.0'))
-    print('  personal caps: {}  GUARD_GROUP_FRACTION={:g}'.format(caps or 'none', frac))
+    print('==== your jobs in SLURM ({}, all partitions, running + pending) ===='.format(user))
     if usage is None:
-        print('usage: ERROR ' + (err or ''))
+        print('  ERROR ' + (err or ''))
         return EXIT_ERROR
-    print('usage source: ' + usage['source'])
+    print('  source: ' + usage['source'])
     for w in usage['warnings']:
         print('  warning: ' + w)
-    g, u = usage['group'], usage['user']
-    print('  group ({} jobs): gpu={} cpu={} mem={}'.format(usage['group_jobs'], g['gpu'], g['cpu'], fmt_mem(g['mem'])))
-    print('  you {} ({} jobs): gpu={} cpu={} mem={}'.format(current_user(), usage['user_jobs'], u['gpu'], u['cpu'],
-                                                           fmt_mem(u['mem'])))
+    print('  counted: {} job(s), gpu={} cpu={} mem={}'.format(usage['jobs'], usage['gpu'], usage['cpu'],
+                                                             fmt_mem(usage['mem'])))
+    if usage['ignored']:
+        print('  not counted (pending, cannot start by themselves): ' + ', '.join(usage['ignored']))
+    caps = get_caps() if env_on('GUARD_LIMIT') else {}
+    print('==== caps set in the environment ====')
+    if not caps:
+        print('  none: every task that is not finished or running is submitted (SLURM queues what does not fit)')
+        print('  to cap, put e.g. GUARD_MAX_GPUS=8 in front of the command (also GUARD_MAX_CPUS, GUARD_MAX_MEM=1500G,')
+        print('  GUARD_MAX_JOBS, GUARD_MAX_SUBMIT)')
+        return EXIT_OK
+    for res, env in CAP_ENVS:
+        if res in caps:
+            print('  {}={}'.format(env, fmt_val(res, caps[res])))
     req = parse_request_string(a.request) if a.request else {'gpu': 0, 'cpu': 0, 'mem': None}
-    viol, never, checks = evaluate_limits(req, lim, usage, caps, frac)
+    viol, never, checks = evaluate_caps(req, usage, caps, ledger_read(None), False)
     print('==== decision for request gpu={} cpu={} mem={} ===='.format(req['gpu'], req['cpu'], fmt_mem(req['mem'])))
     for c in checks:
         print('  ' + c)
-    if not lim['found'] and not caps:
-        print('NO LIMIT KNOWN: the guard would warn and submit')
-        return EXIT_OK
     if viol:
         print('WOULD HOLD: ' + '; '.join(viol) + (' (never fits)' if never else ''))
         return EXIT_LIMIT

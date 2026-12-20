@@ -41,10 +41,10 @@
 # Every sbatch goes through scripts/slurm_guard.py, so the command can simply be re-run: a task whose job (same job
 # name) is queued/running, whose wandb run (project OCTCubeM, name = TASK with "/" -> "_" + "_<YYYYmmdd_HHMMSS>",
 # matched exactly, so --freeze_extractor and fine-tuning runs and DR / DR_binary are never confused) is running, or
-# which finished on wandb with test_auc_roc is skipped; failed/crashed runs are resubmitted. Submission stops when the
-# QOS limit would be exceeded. Re-run later to continue.
-#   GUARD=0 (plain sbatch)  GUARD_FORCE=1 (resubmit anyway)  GUARD_WANDB=0  GUARD_LIMIT=0  GUARD_ON_LIMIT=stop|wait|submit
-#   GUARD_MAX_GPUS/CPUS/JOBS  GUARD_GROUP_FRACTION  GUARD_PYTHON (default python3)  GUARD_WANDB_PYTHON (python with wandb)
+# which finished on wandb with test_auc_roc is skipped; failed/crashed runs are resubmitted. A task over a
+# GUARD_MAX_* cap you set (none by default) is held and reported; re-run later to continue.
+#   GUARD=0 (plain sbatch)  GUARD_FORCE=1 (resubmit anyway)  GUARD_WANDB=0  GUARD_LIMIT=0  GUARD_ON_LIMIT=hold|wait
+#   GUARD_MAX_GPUS/CPUS/MEM/JOBS/SUBMIT (caps you set; none = no limit)  GUARD_PYTHON (default python3)  GUARD_WANDB_PYTHON (python with wandb)
 
 SCRIPT=${1:?"usage: bash $0 SCRIPT [MODEL] [Eval_score] [SUBSETNUM] [ADDCMD] [group: all|main|add|sys|todo_octcube_lp|todo_octcubeir_lp]"}
 MODEL=${2:-"flash_attn_vit_large_patch16"}
@@ -95,6 +95,7 @@ export DRY_RUN=${DRY_RUN:-0}
 # ---- submission guard (scripts/slurm_guard.py) -----------------------------------------------------------------------
 GUARD_PY=${GUARD_PY:-"$(dirname "$0")/slurm_guard.py"}
 guard() { "${GUARD_PYTHON:-python3}" "$GUARD_PY" "$@"; }
+export GUARD_RUN_ID="run$$-$(date +%s)"   # one id per launcher run: GUARD_MAX_SUBMIT and DRY_RUN totals count this run only
 rx_escape() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'; }
 G_SUB=0; G_FIN=0; G_RUN=0; G_HELD=0; G_FAIL=0; G_STOP=""
 guard_count() {  # $1 = exit code of slurm_guard.py; returns 1 when the launcher must stop
@@ -102,15 +103,16 @@ guard_count() {  # $1 = exit code of slurm_guard.py; returns 1 when the launcher
         0)  G_SUB=$((G_SUB + 1)) ;;
         10) G_FIN=$((G_FIN + 1)) ;;
         11) G_RUN=$((G_RUN + 1)) ;;
-        20) G_HELD=$((G_HELD + 1)); G_STOP="held by a SLURM limit"; return 1 ;;
+        20) G_HELD=$((G_HELD + 1)) ;;   # over a GUARD_MAX_* cap you set: reported, go on with the next task
         40) G_FAIL=$((G_FAIL + 1)) ;;
         *)  G_FAIL=$((G_FAIL + 1)); G_STOP="guard error (exit $1)"; return 1 ;;
     esac
 }
 guard_summary() {
     local verb=submitted; [ "$DRY_RUN" = "1" ] && verb="would submit"
-    local msg="SUMMARY: $verb $G_SUB | skipped finished $G_FIN | skipped running/queued $G_RUN | held by limit $G_HELD"
+    local msg="SUMMARY: $verb $G_SUB | skipped finished $G_FIN | skipped running/queued $G_RUN | held by cap $G_HELD"
     [ "$G_FAIL" -gt 0 ] && msg="$msg | failed $G_FAIL"
+    [ "$G_HELD" -gt 0 ] && msg="$msg | held tasks: re-run this command later (or raise the cap)"
     [ -n "$G_STOP" ] && msg="$msg | stopped early ($G_STOP): re-run this command later; finished and running tasks are skipped"
     echo "$msg"
 }
