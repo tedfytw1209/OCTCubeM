@@ -2,7 +2,8 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
-#SBATCH --mem-per-cpu=12gb
+#SBATCH --mem-per-cpu=4gb
+# mem lowered 2026-12-20 from 12gb per CPU (wandb main-process RSS max 8.4 GB over 63 h, num_workers 0); raise again if a job is OOM-killed
 #SBATCH --partition=hpg-turin
 #SBATCH --gpus=1
 #SBATCH --time=72:00:00

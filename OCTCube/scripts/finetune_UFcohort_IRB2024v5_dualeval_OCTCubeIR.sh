@@ -2,7 +2,8 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
-#SBATCH --mem-per-cpu=8gb
+#SBATCH --mem-per-cpu=4gb
+# mem lowered 2026-12-20 from 8gb per CPU (inference only, num_workers 0, towers' main-process RSS max 9.3 GB); raise again if a job is OOM-killed
 #SBATCH --partition=hpg-turin
 #SBATCH --gpus=1
 #SBATCH --time=48:00:00

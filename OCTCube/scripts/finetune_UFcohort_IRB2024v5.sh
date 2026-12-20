@@ -2,7 +2,8 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=16
-#SBATCH --mem-per-cpu=12gb
+#SBATCH --mem-per-cpu=8gb
+# mem lowered 2026-12-20 from 12gb per CPU (192 -> 128 GB: wandb main-process RSS max 8.4 GB; the same OCT pipeline ran all 17 tasks with 16 workers at 128 GB); raise again if a job is OOM-killed
 #SBATCH --partition=hpg-turin
 #SBATCH --gpus=1
 #SBATCH --time=72:00:00
